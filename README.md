@@ -40,7 +40,10 @@ directory is read).
 Each virtual maildir message file, when read, appears to have the exact content
 of the message referenced by the notmuch query, augmented with an 'X-Label'
 header generated automatically by notmuchfs, containing the notmuch tags of
-that message.
+that message. Mount option '-o noxlabel' leaves the header out, serving each
+message exactly as it is on disk, as an IMAP server on top of notmuchfs
+needs: there, the header would change a message's content with every tag
+change.
 
 The name of each virtual maildir message is derived from the real name of
 the maildir message, causing maildir flags to be 'passed through' from the
