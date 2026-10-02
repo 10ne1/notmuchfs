@@ -75,6 +75,14 @@ the real file system itself, and would delete it for good. '-o trash' needs
 header, a client's copy never matches the message it copied, and both would
 end up in the Trash.
 
+A query's result changes whenever a tag does, but nothing on the file system
+changes with it, so a client waiting for inotify events on a view's cur/
+(an IMAP server in IDLE, such as Courier) never hears of it. With mount
+option '-o poke', notmuchfs watches the notmuch database and, after each
+change, creates and removes a directory named .notmuchfs-poke in every
+query's cur/, which raises those events. A burst of changes pokes at most
+once a second. Symlink aliases are not poked, but their targets are.
+
 In general, non-maildir operations such as mkdir() at the root level, rename of
 non-maildir files, etc. which are executed within the virtual file system are
 passed to the backing store.
