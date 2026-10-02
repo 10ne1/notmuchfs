@@ -489,32 +489,66 @@ static long ms_since (const struct timespec *start)
         (now.tv_nsec - start->tv_nsec) / 1000000;
 }
 
+/** The inotify events on the Xapian directory that follow a change. */
+#define POKE_XAPIAN_EVENTS (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE)
+
+/**
+ * Read one batch of events from the poke thread's inotify 'fd', and watch
+ * 'xapian' again if a new directory of that name appeared in the database
+ * directory (watch descriptor 'db_wd').
+ *
+ * @return The read() result.
+ */
+static ssize_t poke_read (int fd, int db_wd, const char *xapian)
+{
+ char buf[4096] __attribute__ ((aligned(__alignof__(struct inotify_event))));
+ ssize_t len = read(fd, buf, sizeof(buf));
+
+ for (char *p = buf; len > 0 && p < buf + len; ) {
+   const struct inotify_event *ev = (const struct inotify_event *)p;
+   if (ev->wd == db_wd && ev->len > 0 && strcmp(ev->name, "xapian") == 0 &&
+       inotify_add_watch(fd, xapian, POKE_XAPIAN_EVENTS) < 0)
+     fprintf(stderr, "ERROR: poke: cannot watch %s: %s\n", xapian,
+             strerror(errno));
+   p += sizeof(struct inotify_event) + ev->len;
+ }
+ return len;
+}
+
 /**
  * Watch the Xapian directory of the notmuch database and poke every query
  * after each change: a commit by notmuch new, a tag change from any client,
  * or a rename through this mount. IMAP servers that wait on inotify (Courier
  * in IDLE) then rescan the folder at once. Bursts of changes are merged: a
  * poke follows 200 ms without further changes, or 1 s after the first one.
+ *
+ * notmuch compact builds the new Xapian directory as xapian.compact, renames
+ * xapian to xapian.old and xapian.compact to xapian, then deletes xapian.old:
+ * the watch follows the old directory and goes with it. So the database
+ * directory is watched as well, and a Xapian directory renamed or created
+ * there is watched in its turn.
  */
 static void *poke_thread (void *arg)
 {
  (void)arg;
 
+ char db[PATH_MAX];
  char xapian[PATH_MAX];
+ snprintf(db, sizeof(db), "%s/.notmuch", global_config.mail_dir);
  snprintf(xapian, sizeof(xapian), "%s/.notmuch/xapian", global_config.mail_dir);
 
  int fd = inotify_init1(IN_CLOEXEC);
- if (fd < 0 ||
-     inotify_add_watch(fd, xapian,
-                       IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE) < 0) {
-   fprintf(stderr, "ERROR: poke: cannot watch %s: %s\n", xapian,
-           strerror(errno));
+ int db_wd = fd < 0 ? -1 : inotify_add_watch(fd, db, IN_MOVED_TO | IN_CREATE);
+ if (db_wd < 0 || inotify_add_watch(fd, xapian, POKE_XAPIAN_EVENTS) < 0) {
+   fprintf(stderr, "ERROR: poke: cannot watch %s: %s\n",
+           db_wd < 0 ? db : xapian, strerror(errno));
+   if (fd >= 0)
+     close(fd);
    return NULL;
  }
 
- char buf[4096] __attribute__ ((aligned(__alignof__(struct inotify_event))));
  for (;;) {
-   if (read(fd, buf, sizeof(buf)) <= 0 && errno != EINTR)
+   if (poke_read(fd, db_wd, xapian) <= 0 && errno != EINTR)
      break;
 
    /* A single commit is several events, and notmuch new or a bulk tag
@@ -524,7 +558,7 @@ static void *poke_thread (void *arg)
    struct pollfd pfd = { .fd = fd, .events = POLLIN };
    for (long left; (left = 1000 - ms_since(&first)) > 0 &&
                    poll(&pfd, 1, left < 200 ? (int)left : 200) > 0; ) {
-     if (read(fd, buf, sizeof(buf)) <= 0)
+     if (poke_read(fd, db_wd, xapian) <= 0)
        break;
    }
    poke_all();
