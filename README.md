@@ -122,8 +122,8 @@ But...
 $ ls ~/my_notmuchfs_mountpoint/inbox
 cur/  new/  tmp/
 $ ls ~/my_notmuchfs_mountpoint/inbox/cur/
-#maildir#cur#1324430382_4.20193.somehost.net,U=4101:2,S
-#maildir#cur#1324427822_1.5704.somehost.net,U=4101:2,S
+#maildir#1324430382_4.20193.somehost.net,U=4101:2,S
+#maildir#1324427822_1.5704.somehost.net,U=4101:2,S
 ...
 ~~~
 
