@@ -259,8 +259,7 @@ static bool in_maildir_subdir (const char *path, const char *base)
  */
 static void real_to_virtual (const char *real, char *virt, size_t length)
 {
- strncpy(virt, real, length - 1);
- virt[length - 1] = '\0';
+ snprintf(virt, length, "%s", real);
 
  char *base = strrchr(virt, '/');
  if (in_maildir_subdir(virt, base))
@@ -559,7 +558,182 @@ typedef struct
  DIR                *fd;
 
  off_t               next_offset;
+
+ /**
+  * The maildirs read so far by this listing to find renamed files, for
+  * type == OPENDIR_TYPE_NOTMUCH_QUERY; see find_listed_renamed().
+  */
+ struct listed_maildir *listed;
 } opendir_t;
+
+/*============================================================================*/
+
+static bool find_renamed (const char *fname, char *found, size_t length);
+
+/**
+ * One maildir's files, read once by a listing, so that finding many renamed
+ * files in it costs one read of its directories rather than one per file.
+ */
+typedef struct listed_maildir
+{
+ /** The maildir, without the /cur or /new. */
+ char                  *dir;
+ /** Its files as "cur/<name>" and "new/<name>", by unique name, cur/ first. */
+ char                 **names;
+ size_t                 count;
+ struct listed_maildir *next;
+} listed_maildir_t;
+
+/**
+ * Compare two unique names (the part of a maildir file name before ':').
+ */
+static int unique_cmp (const char *a, size_t a_length,
+                       const char *b, size_t b_length)
+{
+ int c = memcmp(a, b, MIN(a_length, b_length));
+ if (c != 0)
+   return c;
+ return (a_length > b_length) - (a_length < b_length);
+}
+
+/** qsort() order for listed_maildir_t names. */
+static int listed_name_cmp (const void *pa, const void *pb)
+{
+ const char *a = *(const char * const *)pa;
+ const char *b = *(const char * const *)pb;
+ /* Past the "cur/" or "new/". */
+ int c = unique_cmp(a + 4, strcspn(a + 4, ":"), b + 4, strcspn(b + 4, ":"));
+ /* "cur/" sorts before "new/", the order find_renamed() looks in. */
+ return c != 0 ? c : strcmp(a, b);
+}
+
+static void listed_maildirs_free (listed_maildir_t *listed)
+{
+ while (listed != NULL) {
+   listed_maildir_t *next = listed->next;
+   for (size_t i = 0; i < listed->count; i++)
+     free(listed->names[i]);
+   free(listed->names);
+   free(listed->dir);
+   free(listed);
+   listed = next;
+ }
+}
+
+/**
+ * Read a maildir's cur/ and new/.
+ *
+ * @param[in] dir        The maildir, not necessarily NUL terminated.
+ * @param[in] dir_length The length of 'dir'.
+ * @return The files, or NULL if memory ran out.
+ */
+static listed_maildir_t *listed_maildir_read (const char *dir, int dir_length)
+{
+ listed_maildir_t *listed = calloc(1, sizeof(*listed));
+ if (listed == NULL)
+   return NULL;
+ listed->dir = strndup(dir, dir_length);
+ if (listed->dir == NULL) {
+   free(listed);
+   return NULL;
+ }
+
+ size_t      capacity  = 0;
+ const char *subdirs[] = { "cur", "new" };
+ for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
+   char dir_name[PATH_MAX];
+   snprintf(dir_name, sizeof(dir_name), "%s/%s", listed->dir, subdirs[i]);
+   DIR *dir_handle = opendir(dir_name);
+   if (dir_handle == NULL)
+     continue;
+   struct dirent *de;
+   while ((de = readdir(dir_handle)) != NULL) {
+     if (de->d_name[0] == '.')
+       continue;
+     if (listed->count == capacity) {
+       size_t  new_capacity = capacity == 0 ? 256 : capacity * 2;
+       char  **names = realloc(listed->names, new_capacity * sizeof(char *));
+       if (names == NULL)
+         break;
+       listed->names = names;
+       capacity      = new_capacity;
+     }
+     size_t name_length = strlen(de->d_name);
+     char  *name        = malloc(name_length + 5);
+     if (name == NULL)
+       break;
+     memcpy(name, subdirs[i], 3);
+     name[3] = '/';
+     memcpy(name + 4, de->d_name, name_length + 1);
+     listed->names[listed->count++] = name;
+   }
+   closedir(dir_handle);
+ }
+
+ if (listed->count > 0)
+   qsort(listed->names, listed->count, sizeof(char *), listed_name_cmp);
+ return listed;
+}
+
+/**
+ * find_renamed() for a listing, which may look up many files in the same
+ * maildir: each maildir is read once, the first time a file in it is
+ * missing, and kept until the listing ends. A file renamed again after its
+ * maildir was read is not found, and is left out of this listing as a
+ * missing file would be.
+ *
+ * @param[in,out] p_listed The maildirs this listing has read.
+ * @param[in]     fname    The file name recorded in the database.
+ * @param[out]    found    The current name, if any.
+ * @param[in]     length   The length of 'found'.
+ * @return true if a file was found.
+ */
+static bool find_listed_renamed (listed_maildir_t **p_listed,
+                                 const char        *fname,
+                                 char              *found,
+                                 size_t             length)
+{
+ const char *base = strrchr(fname, '/');
+ if (!in_maildir_subdir(fname, base))
+   return false;
+ /* The maildir, without the /cur or /new. */
+ int dir_length = base - fname - 4;
+ base++;
+ size_t unique_length = strcspn(base, ":");
+
+ listed_maildir_t *listed = *p_listed;
+ while (listed != NULL &&
+        !(strncmp(listed->dir, fname, dir_length) == 0 &&
+          listed->dir[dir_length] == '\0'))
+   listed = listed->next;
+ if (listed == NULL) {
+   listed = listed_maildir_read(fname, dir_length);
+   if (listed == NULL)
+     return find_renamed(fname, found, length);
+   listed->next = *p_listed;
+   *p_listed    = listed;
+ }
+
+ /* The first name whose unique name is not below the one looked for. */
+ size_t low  = 0;
+ size_t high = listed->count;
+ while (low < high) {
+   size_t      mid  = low + (high - low) / 2;
+   const char *name = listed->names[mid] + 4;
+   if (unique_cmp(name, strcspn(name, ":"), base, unique_length) < 0)
+     low = mid + 1;
+   else
+     high = mid;
+ }
+ if (low == listed->count)
+   return false;
+ const char *name = listed->names[low] + 4;
+ if (unique_cmp(name, strcspn(name, ":"), base, unique_length) != 0)
+   return false;
+
+ int n = snprintf(found, length, "%s/%s", listed->dir, listed->names[low]);
+ return n > 0 && (size_t)n < length;
+}
 
 /*============================================================================*/
 
@@ -567,6 +741,7 @@ static int notmuchfs_opendir (const char* path, struct fuse_file_info* fi)
 {
  int        res    = 0;
  opendir_t *dir_fd = (opendir_t *) malloc(sizeof(opendir_t));
+ dir_fd->listed = NULL;
 
  if (strcmp(path, "/") == 0) {
    /* Listing '/', so show the backing directory. */
@@ -692,6 +867,7 @@ static int notmuchfs_releasedir (const char *path, struct fuse_file_info *fi)
      struct fuse_context *p_fuse_ctx = fuse_get_context();
      notmuch_context_t *p_ctx = (notmuch_context_t *)p_fuse_ctx->private_data;
      database_close(p_ctx);
+     listed_maildirs_free(dir_fd->listed);
    }
    else if (dir_fd->type == OPENDIR_TYPE_BACKING_DIR) {
      int ret = closedir(dir_fd->fd);
@@ -704,6 +880,56 @@ static int notmuchfs_releasedir (const char *path, struct fuse_file_info *fi)
    dir_fd = NULL;
  }
  return 0;
+}
+
+/*============================================================================*/
+
+/**
+ * Find the current name of a maildir file that was renamed after the
+ * database recorded it: a file in the same maildir's cur/ or new/ with the
+ * same unique name (the part before ':'). A file is renamed to change its
+ * flags, or moved from new/ to cur/, by mbsync or an MUA working on the real
+ * maildir, which the database only learns of at the next 'notmuch new', and
+ * by notmuch itself, which renames the file before it records the new name.
+ * A listing in between would otherwise leave the message out, and an IMAP
+ * server would expunge it and give it a new UID.
+ *
+ * @param[in]  fname  The file name recorded in the database.
+ * @param[out] found  The current name, if any.
+ * @param[in]  length The length of 'found'.
+ * @return true if a file was found.
+ */
+static bool find_renamed (const char *fname, char *found, size_t length)
+{
+ const char *base = strrchr(fname, '/');
+ if (!in_maildir_subdir(fname, base))
+   return false;
+ /* The maildir, without the /cur or /new. */
+ int dir_length = base - fname - 4;
+ base++;
+ size_t unique_length = strcspn(base, ":");
+
+ const char *subdirs[] = { "cur", "new" };
+ for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
+   char dir_name[PATH_MAX];
+   snprintf(dir_name, sizeof(dir_name), "%.*s/%s", dir_length, fname,
+            subdirs[i]);
+   DIR *dir = opendir(dir_name);
+   if (dir == NULL)
+     continue;
+   struct dirent *de;
+   while ((de = readdir(dir)) != NULL) {
+     if (strncmp(de->d_name, base, unique_length) == 0 &&
+         (de->d_name[unique_length] == ':' ||
+          de->d_name[unique_length] == '\0')) {
+       int n = snprintf(found, length, "%s/%s", dir_name, de->d_name);
+       closedir(dir);
+       return n > 0 && (size_t)n < length;
+     }
+   }
+   closedir(dir);
+ }
+ return false;
 }
 
 /*============================================================================*/
@@ -731,9 +957,18 @@ static int fill_dir_with_message (opendir_t         *dir_fd,
  int res = 0;
 
  const char *fname = notmuch_message_get_filename(p_message);
+ char renamed[PATH_MAX];
  if (fname != NULL) {
    struct stat stbuf;
-   if (stat(fname, &stbuf) == 0) {
+   int st = stat(fname, &stbuf);
+   int err = errno;
+   if (st != 0 && err == ENOENT &&
+       find_listed_renamed(&dir_fd->listed, fname, renamed, PATH_MAX)) {
+     fname = renamed;
+     st = stat(fname, &stbuf);
+     err = errno;
+   }
+   if (st == 0) {
      char trans_name[PATH_MAX];
      real_to_virtual(fname, trans_name, PATH_MAX);
 
@@ -747,14 +982,14 @@ static int fill_dir_with_message (opendir_t         *dir_fd,
        res = INT_MAX;
      }
    }
-   else if (errno == ENOENT) {
+   else if (err == ENOENT) {
      /* If a message is gone, don't stop the whole readdir(). */
      fprintf(stderr, "WARNING: Skipping missing file \"%s\".\n", fname);
    }
    else {
      fprintf(stderr, "ERROR: notmuch message stat error \"%s\" %s.\n", fname,
-             strerror(errno));
-     res = -errno;
+             strerror(err));
+     res = -err;
    }
  }
  else {
