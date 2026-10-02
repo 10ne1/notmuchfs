@@ -66,7 +66,14 @@ Symbolic links to directories have their targets interpreted as notmuch
 queries, providing query 'aliases'.
 
 The unlinking of virtual maildir messages is supported - the real message
-file is unlinked.
+file is unlinked. With mount option '-o trash=.Trash', it is moved to its
+Maildir++ account's .Trash folder instead, unless a copy is already there
+(an IMAP client that deletes by COPY to Trash then EXPUNGE leaves one). An
+IMAP server cannot move a message out of notmuchfs into a Trash folder on
+the real file system itself, and would delete it for good. '-o trash' needs
+'-o noxlabel', and notmuchfs refuses to start without it: with the X-Label
+header, a client's copy never matches the message it copied, and both would
+end up in the Trash.
 
 In general, non-maildir operations such as mkdir() at the root level, rename of
 non-maildir files, etc. which are executed within the virtual file system are
