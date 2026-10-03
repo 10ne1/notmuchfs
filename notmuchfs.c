@@ -56,6 +56,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
+#include <ctype.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <dirent.h>
@@ -1999,6 +2000,22 @@ static int unlink_to_trash (const char *real)
          *out++ = *in;
      }
      *out = '\0';
+   }
+
+   /* Drop an mbsync UID (",U=<digits>") from the name. It is the UID of
+    * the folder the file came from, so in the Trash it is either above any
+    * UID assigned there or already another message's. mbsync then fails the
+    * whole Trash box on every run ("UID 4 is beyond highest assigned UID 1",
+    * "duplicate UID 4"), while still expunging the message from the server's
+    * folder, so the server keeps no copy. Without a UID, mbsync uploads the
+    * file as a new message and names it with its Trash UID.
+    */
+   char *uid = strstr(strrchr(target, '/'), ",U=");
+   if (uid != NULL && isdigit((unsigned char)uid[3])) {
+     char *end = uid + 3;
+     while (isdigit((unsigned char)*end))
+       end++;
+     memmove(uid, end, strlen(end) + 1);
    }
  }
 
