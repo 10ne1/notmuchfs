@@ -1,7 +1,0 @@
-NOTMUCHFS=../notmuchfs
-TEST_ROOT=`pwd`/testdir/
-
-die() {
- echo $1
- exit 1;
-}

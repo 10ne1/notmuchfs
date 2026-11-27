@@ -2,3 +2,4 @@
 *.dep
 notmuchfs
 tags
+notmuchfs-asan

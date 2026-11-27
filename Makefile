@@ -32,8 +32,22 @@ all: notmuchfs
 notmuchfs: $(OBJS)
 	$(CC) -o $@ $+ $(LIBS)
 
+# Run the tests (see tests/run.sh). check-asan runs them on a build with
+# AddressSanitizer and UBSan, failing a test on any report.
+check: notmuchfs
+	sh tests/run.sh ./notmuchfs $(TESTS)
+
+notmuchfs-asan: notmuchfs.c
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer \
+	  -o $@ notmuchfs.c $(LIBS)
+
+check-asan: notmuchfs-asan
+	NOTMUCHFS_SANITIZED=1 sh tests/run.sh ./notmuchfs-asan $(TESTS)
+
 clean:
-	rm -f *.o *.dep notmuchfs
+	rm -f *.o *.dep notmuchfs notmuchfs-asan
+
+.PHONY: all check check-asan clean
 
 %.o : %.c
 	$(COMPILE.c) -MD -o $@ $<

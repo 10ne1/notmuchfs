@@ -5,6 +5,19 @@ Compilation commands
 Simply:
  $ make
 
+Tests
+-----
+ $ make check
+
+runs the tests in tests/, each in its own temporary mail store, notmuch
+database and mount, so they never touch your own mail or notmuch
+configuration. They need notmuch, fusermount3, python3 and /dev/fuse. The
+checks that drive an IMAP server need courierimapd (courier-imap), and one test
+also needs mbsync (isync); without them, those checks are skipped.
+'make check-asan' runs the same tests on a build with AddressSanitizer and
+UBSan. 'make check TESTS="trash poke"' runs only some of them, and
+'V=1 make check' shows every test's output.
+
 Platforms
 ---------
 Any platform that supports FUSE and Notmuch should be supported, but only
